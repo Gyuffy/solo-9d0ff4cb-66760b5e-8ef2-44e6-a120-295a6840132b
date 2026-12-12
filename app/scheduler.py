@@ -68,6 +68,202 @@ class SafeCombo:
         return len(self.group)
 
 
+def solve_optimal(
+    trays_by_id: dict[int, TraySpec],
+    capacity: int,
+    remaining_ids: Sequence[int],
+    oven_free_at: int,
+) -> list[tuple[tuple[int, ...], int, int]] | None:
+    """快速精确求最优排程的内核（位掩码 + 迭代炉次 + 记忆化字典序 DFS）。
+
+    返回 ``[(组内盘 id 元组（按 id 升序）, 进炉分钟, 烤制时长), ...]``（按炉序）；
+    无解返回 ``None``。最优口径与 :meth:`Scheduler.solve` 的旧实现完全一致：
+    先最小化炉次数，炉次相同则最小化逐炉进炉分钟序列（字典序，第一个不同处
+    取较早者）。
+
+    与旧的“对所有状态无界 DP”相比，这里用三处结构把 n<=10 的搜索压到毫秒级：
+
+    1. 外层按“各时长类别 ``ceil(盘数/炉位)`` 之和”的炉次下界逐 k 迭代，
+       固定 k 的 DFS 带 ``k < 下界`` / ``k > 盘数`` 剪枝，基准场景
+       （5 炉位 10 盘等时长）在 k=2 即定案；
+    2. 候选炉组按规范开炉时刻排序，一旦当前最优首炉时刻已确定，首炉更晚的
+       候选直接截断；同首炉时刻再比较后缀字典序；
+    3. 根上先用位掩码可行性 DFS 拒绝无解；失败状态关于烤箱空闲时刻单调
+       （更早空闲支配更晚空闲），记录失败下界做支配剪枝。
+
+    所有剪枝都不改变完备性：规范最早开炉时刻支配一切更晚开法（见模块头），
+    枚举覆盖全部合法炉组与全部炉次划分。
+    """
+    ids = tuple(sorted(set(remaining_ids)))
+    n = len(ids)
+    if n == 0:
+        return []
+
+    specs = [trays_by_id[tid] for tid in ids]
+
+    # 每个烤制时长类别占用的本地位掩码（炉组不可跨时长）。
+    class_masks: dict[int, int] = {}
+    members_by_duration: dict[int, list[int]] = {}
+    for local_idx, tray in enumerate(specs):
+        members_by_duration.setdefault(tray.duration, []).append(local_idx)
+        class_masks[tray.duration] = (
+            class_masks.get(tray.duration, 0) | (1 << local_idx)
+        )
+
+    # 预计算全部结构合法炉组（相对 ids 的本地位掩码）：
+    # (mask, duration, max_earliest, min_latest, size)
+    groups: list[tuple[int, int, int, int, int]] = []
+    for duration, members in members_by_duration.items():
+        m = len(members)
+        for member_mask in range(1, 1 << m):
+            size = member_mask.bit_count()
+            if size > capacity:
+                continue
+            group_mask = 0
+            max_earliest = -10**18
+            min_latest = 10**18
+            for k in range(m):
+                if member_mask & (1 << k):
+                    local_idx = members[k]
+                    group_mask |= 1 << local_idx
+                    earliest = specs[local_idx].earliest
+                    latest = specs[local_idx].latest
+                    if earliest > max_earliest:
+                        max_earliest = earliest
+                    if latest < min_latest:
+                        min_latest = latest
+            groups.append(
+                (group_mask, duration, max_earliest, min_latest, size)
+            )
+
+    def batch_lower_bound(rem_mask: int) -> int:
+        """覆盖 rem 至少需要的炉次数（按时长类别分别计 ceil(盘数/炉位)）。"""
+        total = 0
+        for class_mask in class_masks.values():
+            count = (rem_mask & class_mask).bit_count()
+            total += (count + capacity - 1) // capacity
+        return total
+
+    full_mask = (1 << n) - 1
+
+    # ---- 位掩码可行性 DFS（任意炉数 + 记忆化）：无解快速拒绝 / 分支剪枝 ----
+    feasible_memo: dict[tuple[int, int], bool] = {}
+
+    def can_any(rem_mask: int, free_at: int) -> bool:
+        if rem_mask == 0:
+            return True
+        key = (rem_mask, free_at)
+        cached = feasible_memo.get(key)
+        if cached is not None or key in feasible_memo:
+            return cached
+
+        candidates: list[tuple[int, int, int, int]] = []
+        for group_mask, duration, max_earliest, min_latest, size in groups:
+            if (group_mask & rem_mask) != group_mask:
+                continue
+            start = max(free_at, max_earliest)
+            if start > min_latest:
+                continue
+            candidates.append((size, start, group_mask, duration))
+        # 大组、早开炉优先：有解实例通常第一条路径即成功。
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        for _size, start, group_mask, duration in candidates:
+            if can_any(rem_mask ^ group_mask, start + duration):
+                feasible_memo[key] = True
+                return True
+        feasible_memo[key] = False
+        return False
+
+    if not can_any(full_mask, oven_free_at):
+        return None
+
+    # ---- 固定恰好 k 炉的字典序最优 DFS ----
+    # memo[(rem, free_at, k)] = 最优后缀步序列（每步 (mask, start, duration)）或 None
+    best_memo: dict[tuple[int, int, int], tuple[tuple[int, int, int], ...] | None] = {}
+    # 失败支配：(rem,k) 在 free_at=f 失败，则任何 free_at' >= f 同样失败；
+    # 记录已知最小失败 f。
+    fail_floor: dict[tuple[int, int], int] = {}
+
+    def best_k(
+        rem_mask: int, free_at: int, k: int
+    ) -> tuple[tuple[int, int, int], ...] | None:
+        if k == 0:
+            return () if rem_mask == 0 else None
+        if rem_mask == 0:
+            return None
+
+        key = (rem_mask, free_at, k)
+        if key in best_memo:
+            return best_memo[key]
+
+        if k < batch_lower_bound(rem_mask) or k > rem_mask.bit_count():
+            best_memo[key] = None
+            return None
+
+        known_floor = fail_floor.get((rem_mask, k))
+        if known_floor is not None and free_at >= known_floor:
+            best_memo[key] = None
+            return None
+
+        if not can_any(rem_mask, free_at):
+            fail_floor[(rem_mask, k)] = (
+                min(known_floor, free_at) if known_floor is not None else free_at
+            )
+            best_memo[key] = None
+            return None
+
+        candidates: list[tuple[int, int, int]] = []
+        for group_mask, duration, max_earliest, min_latest, _size in groups:
+            if (group_mask & rem_mask) != group_mask:
+                continue
+            start = max(free_at, max_earliest)
+            if start > min_latest:
+                continue
+            candidates.append((start, group_mask, duration))
+        candidates.sort(key=lambda item: item[0])
+
+        best_steps: tuple[tuple[int, int, int], ...] | None = None
+        best_starts: tuple[int, ...] | None = None
+
+        for start, group_mask, duration in candidates:
+            # 候选按首炉时刻升序；已有更优首炉时，首炉更晚的候选必败。
+            if best_starts is not None and start > best_starts[0]:
+                break
+            tail = best_k(rem_mask ^ group_mask, start + duration, k - 1)
+            if tail is None:
+                continue
+            candidate_steps = ((group_mask, start, duration),) + tail
+            starts = tuple(step[1] for step in candidate_steps)
+            if best_starts is None or starts < best_starts:
+                best_steps = candidate_steps
+                best_starts = starts
+
+        if best_steps is None:
+            fail_floor[(rem_mask, k)] = (
+                min(known_floor, free_at) if known_floor is not None else free_at
+            )
+        best_memo[key] = best_steps
+        return best_steps
+
+    minimum_k = batch_lower_bound(full_mask)
+    for k in range(minimum_k, n + 1):
+        steps = best_k(full_mask, oven_free_at, k)
+        if steps is None:
+            continue
+        rendered: list[tuple[tuple[int, ...], int, int]] = []
+        for group_mask, start, duration in steps:
+            group_ids = tuple(
+                ids[local_idx]
+                for local_idx in range(n)
+                if group_mask & (1 << local_idx)
+            )
+            rendered.append((group_ids, start, duration))
+        return rendered
+
+    return None
+
+
 class Scheduler:
     """精确求解器。盘数上限 10，子集枚举规模很小。"""
 
@@ -148,48 +344,23 @@ class Scheduler:
     ) -> list[BatchDecision] | None:
         """返回一条**炉次最少**（其次开炉时刻序列最早）的可行序列；无解 None。
 
-        每个状态枚举全部合法组并记忆化，在所有可行序列中按
-        ``(炉次数, 各炉开炉分钟序列)`` 取最优，因此长盘会优先同炉。
+        最优口径：在所有可行序列中按 ``(炉次数, 各炉开炉分钟序列)`` 取字典序
+        最小，因此长盘会优先同炉、同炉次下逐炉进炉分钟尽早（第一个不同处
+        取较早方案）。搜索由 :func:`solve_optimal` 的位掩码迭代 DFS 完成，
+        精确枚举而非启发式近似。
         """
-        memo: dict[tuple[frozenset[int], int], list[BatchDecision] | None] = {}
-
-        def dfs(rem: frozenset[int], free_at: int) -> list[BatchDecision] | None:
-            if not rem:
-                return []
-            key = (rem, free_at)
-            if key in memo:
-                return memo[key]
-
-            best_score: tuple[int, tuple[int, ...]] | None = None
-            best_plan: list[BatchDecision] | None = None
-
-            for group, duration in self.iter_groups(rem):
-                start = max(
-                    free_at,
-                    max(self.trays[tid].earliest for tid in group),
-                )
-                if start > min(self.trays[tid].latest for tid in group):
-                    continue
-                tail = dfs(rem.difference(group), start + duration)
-                if tail is None:
-                    continue
-                candidate = [
-                    BatchDecision(
-                        tray_ids=group,
-                        start_minute=start,
-                        duration_minute=duration,
-                        occupied_until=start + duration,
-                    )
-                ] + tail
-                score = (len(candidate), tuple(d.start_minute for d in candidate))
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_plan = candidate
-
-            memo[key] = best_plan
-            return best_plan
-
-        return dfs(frozenset(remaining), oven_free_at)
+        rendered = solve_optimal(self.trays, self.capacity, remaining, oven_free_at)
+        if rendered is None:
+            return None
+        return [
+            BatchDecision(
+                tray_ids=group_ids,
+                start_minute=start,
+                duration_minute=duration,
+                occupied_until=start + duration,
+            )
+            for group_ids, start, duration in rendered
+        ]
 
     # ------------------------------------------------------------------
     # 面向 API 的两个规划问题

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from . import schemas
 from .models import Batch, Plan, Tray
+from .preview_cache import preview_cache
 from .scheduler import Scheduler, SafeCombo, TraySpec
 
 # 单进程内串行化同一进程的确认请求；SQLite 写锁与事务再提供一层保护。
@@ -210,8 +211,33 @@ def suggest(db: Session, plan_id: int, minute: int) -> schemas.SuggestResponse:
     )
 
 
-def build_schedule(db: Session, plan_id: int) -> schemas.ScheduleResponse:
-    plan = get_plan(db, plan_id)
+def schedule_state_key(plan: Plan) -> tuple:
+    """排程输入的完整状态指纹。
+
+    调度结果只取决于 ``capacity``、烤箱空闲时刻与各盘（id/状态/窗口/时长）；
+    确认落库会改变盘状态与 ``oven_free_at``，故指纹随之变化，缓存不会把
+    确认前的排程误发给确认后的查询。
+    """
+    return (
+        plan.id,
+        plan.capacity,
+        oven_free_at(plan),
+        tuple(
+            sorted(
+                (
+                    t.id,
+                    t.status,
+                    t.earliest_minute,
+                    t.latest_minute,
+                    t.duration_minute,
+                )
+                for t in plan.trays
+            )
+        ),
+    )
+
+
+def _compute_schedule_response(plan: Plan) -> schemas.ScheduleResponse:
     free_at = oven_free_at(plan)
     pending_ids = frozenset(t.id for t in pending_trays(plan))
     scheduler = build_scheduler(plan)
@@ -244,6 +270,14 @@ def build_schedule(db: Session, plan_id: int) -> schemas.ScheduleResponse:
         oven_free_at=free_at,
         schedule=items,
         message="这是一条满足全部窗口与串行炉次约束的可行排程（仅预览，不落库）。",
+    )
+
+
+def build_schedule(db: Session, plan_id: int) -> schemas.ScheduleResponse:
+    plan = get_plan(db, plan_id)
+    # 同状态的并发首查（四个工位）由预览缓存单飞合并：只计算一次，其余复用。
+    return preview_cache.get_or_compute(
+        schedule_state_key(plan), lambda: _compute_schedule_response(plan)
     )
 
 

@@ -255,3 +255,108 @@ docker compose up --build
 两个指定自测剧本（先烤耽误余盘、迟来确认）均按预期被系统拦截/引导；
 Docker Compose 产物齐备，唯一未在本环境完成的是因沙箱无 Docker/Registry
 网络而无法实际 `compose up`，已在第 4 节明确标注并给出复跑方式。
+
+---
+
+## 6. 第二轮：`GET /api/plans/{id}/schedule` 交班四人并发提速（2026-12-12）
+
+本轮任务：同机新建基准计划（5 炉位、10 盘、每盘 5 分钟、最早进炉分钟
+依次 0..9、最晚均 60），四人同时首查 `/schedule`，从提交计划到收齐四份
+结果的耗时不得超过**原版单人同流程**的 1.5 倍；排程最优口径与确认重叠
+一致性语义不变。
+
+### 6.1 瓶颈实测与定位（本环境真实数据）
+
+用与 Dockerfile `CMD` 相同的 uvicorn 命令分别跑改动前（HEAD 原样，
+`git archive HEAD` 解到 `/tmp/bench/orig-app` 起在 8001）与改动后服务，
+并以纯标准库脚本 `scripts/bench_schedule.py` 复现：
+
+| 指标 | 原版（HEAD） | 提速后 |
+|---|---|---|
+| 内核 `Scheduler.solve` 基准实例单次 | ≈ 6.0 s（cProfile：465,163 次 DFS 调用、481,973 次 `iter_groups`、约 1,760,494 次组内 max/min 生成） | ≈ 3–5 ms（约千次级位运算/递归） |
+| 单人同流程（提交+一次 schedule，HTTP 端到端） | 6.0–6.1 s（题目实测约 7 s） | 0.019 s（query 9–12 ms） |
+| 四人同时首查，提交计划→收齐四份 | **24.8 s**（各请求 21.3–24.8 s，GIL 下近似串行，与题目约 28 s 同形） | **0.033–0.038 s**（各请求 20–24 ms） |
+| 验收比值（新版四人 / 原版单人 6.104 s） | — | **0.01**，远优于 ≤ 1.50 |
+
+根因：旧 `solve` 的记忆化 DP 以 `(frozenset(剩余盘), 烤箱空闲时刻)` 为键，
+为了求根状态的最优解，会把所有可达状态（含大量由路径产生的不同 `free_at`）
+的最优后缀全部算完，并为每条边拼接/复制完整方案列表；基准实例窗口极宽、
+时长统一，导致状态空间与常数开销同时爆炸。
+
+### 6.2 改动内容（保持公开契约与最优口径）
+
+1. **`app/scheduler.py` 新增 `solve_optimal()` 精确快核，`Scheduler.solve`
+   改为薄适配**（返回类型仍是 `list[BatchDecision] | None`，
+   `feasible/safe_combinations/earliest_safe_minute/iter_groups` 全部不动，
+   确认路径行为不变）：
+   - 内部改用 10 位整数位掩码表示剩余盘与炉组，预计算每个合法炉组的
+     `(mask, duration, max_earliest, min_latest, size)`；
+   - 炉次下界 `Σ_d ceil(该时长类盘数 / capacity)`，外层从下界逐 k 迭代，
+     第一个存在**恰好 k 炉**方案的 k 即最少炉次；
+   - 固定 k 内记忆化 DFS 求字典序最早进炉分钟序列：候选组按规范开炉时刻
+     `max(free_at, max earliest)` 升序，已有最优首炉后截断首炉更晚的候选，
+     同首炉再比较后缀元组；
+   - 根上先用位掩码 `can_any` 可行性 DFS（记忆化、大组优先）快速拒绝无解；
+     并利用「更早烤箱空闲支配更晚空闲」的单调性，对 `(rem,k)` 的失败
+     `free_at` 做支配剪枝。所有剪枝均有完备性论证（规范最早开法支配一切
+     更晚开法；枚举覆盖全部合法组与划分），最优目标
+     `(炉次数, 逐炉进炉分钟元组)` 与旧实现逐字一致。
+2. **新增 `app/preview_cache.py`**：有界 LRU（默认 512 键）+ 每键
+   `threading.Lock` 双检的单飞缓存。`app/service.py` 的 `build_schedule`
+   先读计划并计算状态指纹 `(plan_id, capacity, oven_free_at,
+   (tray_id,status,earliest,latest,duration) 排序元组)`，同指纹的四个并发
+   首查只执行一次求解与响应装配，其余等待后复用同一 `ScheduleResponse`
+   （纯 Pydantic 数据，无 ORM 引用跨会话）。
+3. **缓存一致性**：确认成功会改盘状态并推高 `oven_free_at`，指纹必变，
+   确认后发出的查询只会命中「余盘 + 实际占用截止」新键；确认失败不写库、
+   旧键继续有效；与确认重叠的查询按各自请求快照命中确认前/后键均合法
+   （题目明确允许）。`app/db.py::configure_database` 切换数据库时调用
+   `reset_preview_cache()`，保证 pytest 每用例临时库之间不串缓存。
+4. **新增 `scripts/bench_schedule.py`**（纯标准库）：`single/four/overlap/
+   compare` 四种模式，`compare` 可用 `BASELINE_URL` 指向原版服务自动计算
+   1.5 倍比值；README 增补复现命令与目录说明。
+5. **测试**：`tests/test_scheduler.py` 增加基准实例精确答案+<1s 速度回归、
+   重复性、字典序 tie-break、120 组新内核 vs 独立暴力最优分数对拍；
+   新增 `tests/test_schedule_perf.py`（四人并发首查一致且 <5s、确认后缓存
+   失效只排余盘且首炉 ≥ 占用截止、失败确认后旧缓存仍正确、缓存单飞
+   工厂只执行一次）。
+
+### 6.3 本轮实测与对拍记录
+
+- `pytest -q`：**224 passed**（原 216 全部保持通过 + 新增 8 项），约 2.8 s。
+- `scripts/smoke_test.py http://127.0.0.1:8000`：**19 通过 / 0 失败**。
+- 新旧求解器分数对拍（比较 `(炉次数, 进炉分钟元组)`，并校验候选方案
+  合法、覆盖全部盘）：候选快核 4000 组随机（n≤10，含 394 组 n≤7 独立
+  暴力 oracle）**0 不一致**；集成后的 `Scheduler.solve` 再对 2500 组
+  随机 vs HEAD 旧实现 **0 不一致**，另加 120 组暴力最优对拍通过。
+- n=10 性能扫描 3000 组（紧窗/混合时长/极宽等对抗分布）：总 79 s，
+  最差 686 ms（多为需穷尽证明的无解紧窗实例），p99.9 ≈ 460 ms；
+  验收基准 W 稳定在约 3–5 ms/次。
+- 真实 HTTP：`bench_schedule.py compare`（新版 8000 vs `git archive HEAD`
+  原版 8001）：新版四人 **0.038 s**、答案
+  `[盘1-5@4→9, 盘6-10@9→14]`；原版单人 **6.104 s**；比值 **0.01 ≤ 1.5**，
+  脚本结论 PASS（`four` 模式另测 0.033/0.035 s，系统自带 `python3` 亦可运行）。
+- 重叠/并发：`overlap` 模式（4 查询与 `[1..5]@4` 确认经 Barrier 同时发出）
+  确认 20–36 ms 成功、重叠查询返回确认前完整炉况（允许），确认后新查询
+  精确返回 `[6..10]@9→14` 且首炉 ≥ 占用截止 9，语义 PASS；
+  压测 32 个并发 `/schedule` 同计划 182 ms 全部正确；10 轮
+  （每轮 4 查 + 2 确认、10 轮线程并发）0.91 s 无异常，落库状态一致。
+- 容器：本沙箱仍无 `docker`/`dockerd`/`/var/run/docker.sock`，未能
+  `docker compose up`；已用与 Dockerfile `CMD` 完全一致的
+  `uvicorn app.main:app --host 0.0.0.0 --port 8000`（按
+  `requirements.txt` 锁定版本的干净 venv）完成全部实测；`docker-compose.yml`
+  YAML 解析通过，`Dockerfile` 的 `COPY app ./app` 会自动包含新增
+  `app/preview_cache.py`，无需改镜像/Compose。
+
+### 6.4 改动文件清单（本轮）
+
+- 修改：`app/scheduler.py`（新增 `solve_optimal`，重写 `Scheduler.solve` 适配）、
+  `app/service.py`（状态指纹 + 缓存装配，抽出 `_compute_schedule_response`）、
+  `app/db.py`（切库清缓存）、`README.md`、`REPORT.md`、
+  `tests/test_scheduler.py`（+4 测试与暴力最优 oracle）。
+- 新增：`app/preview_cache.py`、`tests/test_schedule_perf.py`（4 测试）、
+  `scripts/bench_schedule.py`。
+- 未改动 API 契约、数据库结构、Dockerfile、docker-compose.yml 与既有
+  确认/试查语义；所有原有 216 项测试与 19 项冒烟保持通过。
+- 说明：本轮未执行 git commit（用户未要求）；沙箱内用于对拍/压测的
+  临时脚本与原版检出均在 `/tmp/bench`，不污染仓库。

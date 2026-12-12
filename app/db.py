@@ -13,6 +13,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from .preview_cache import reset_preview_cache
+
 DEFAULT_DATABASE_URL = "sqlite:///./data/bakery.db"
 
 
@@ -40,6 +42,10 @@ def configure_database(url: Optional[str] = None) -> Engine:
     global engine, SessionLocal
 
     url = url or os.getenv("BAKERY_DATABASE_URL", DEFAULT_DATABASE_URL)
+
+    # 数据库（可能是测试临时库）切换后，清空与计划状态绑定的排程预览缓存，
+    # 避免跨库/跨用例的缓存键串用。
+    reset_preview_cache()
 
     if url.startswith("sqlite"):
         _prepare_sqlite_file(url)

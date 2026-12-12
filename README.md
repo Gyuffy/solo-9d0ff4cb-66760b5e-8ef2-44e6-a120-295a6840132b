@@ -9,8 +9,15 @@
 
 - 技术栈：FastAPI + Pydantic v2 + SQLAlchemy 2 + SQLite（单文件，卷持久化）
 - 试查入口：Swagger UI <http://127.0.0.1:8000/docs>（根路径 `/` 自动跳转 `/docs`）
-- 正确性：精确子集 DFS + 记忆化（非启发式），并经 200 组随机用例与独立
-  时间步暴力 oracle 对拍；另有 216 项 pytest 与 19 项真实 HTTP 冒烟。
+- 正确性：精确子集枚举 + 记忆化 DFS（非启发式），`/schedule` 内核为位掩码迭代
+  炉次 + 字典序分支限界，仍逐案保证「炉次最少、同炉次逐炉进炉分钟最早」；
+  经 200 组随机用例与独立时间步暴力 oracle 对拍，并对新旧求解器做了数千组
+  随机对拍；另有 224 项 pytest 与 19 项真实 HTTP 冒烟。
+- 交班性能：基准场景（5 炉位 / 10 盘 / 每盘 5 分钟 / earliest 0..9 / latest 60）
+  下，四人同时首查 `GET /api/plans/{id}/schedule`，从提交计划到收齐四份约
+  **0.03–0.05 秒**（原版单人同流程约 6–7 秒、原版四人并发约 25–28 秒），
+  远优于「≤ 原版单人 1.5 倍」的验收线；同状态预览另有进程内缓存 + 单飞合并，
+  确认落库后状态指纹变化即自动失效。复现：`python scripts/bench_schedule.py`。
 
 ---
 
@@ -63,10 +70,27 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 跑测试与冒烟：
 
 ```bash
-pytest -q                                   # 216 项单元/API/对拍测试
+pytest -q                                   # 224 项单元/API/对拍/并发回归测试
 python scripts/smoke_test.py                # 对已运行服务做 19 项端到端断言
 # 也可指定地址：python scripts/smoke_test.py http://127.0.0.1:8000
 ```
+
+交班性能场景复现（纯标准库；先按上面方式启动服务或 `docker compose up --build`）：
+
+```bash
+# 四人同时首查基准计划，打印端到端耗时与排程答案
+python scripts/bench_schedule.py http://127.0.0.1:8000 four
+# 单人同流程
+python scripts/bench_schedule.py http://127.0.0.1:8000 single
+# 四人查询与合法确认并发 + 确认后只排余盘的语义校验
+python scripts/bench_schedule.py http://127.0.0.1:8000 overlap
+# 用 BASELINE_URL 指向原版服务（如另起一份 HEAD 代码在 8001），自动算 1.5 倍比值
+BASELINE_URL=http://127.0.0.1:8001 python scripts/bench_schedule.py \
+    http://127.0.0.1:8000 compare
+```
+
+基准场景的最优排程固定为：第 4 分钟烤盘号 1–5（占用至 9），第 9 分钟烤
+盘号 6–10（占用至 14），共 2 炉。
 
 ---
 
@@ -200,13 +224,18 @@ curl "$B/api/plans/2/schedule"             # 一条最少炉次的可行排程�
 │   ├── schemas.py     # Pydantic 契约与校验
 │   ├── models.py      # Plan / Tray / Batch / batch_trays（SQLAlchemy）
 │   ├── db.py          # 引擎/会话/建表/SQLite PRAGMA
-│   ├── service.py     # 录入、试查装配、确认六步核对与原子落库
-│   └── scheduler.py   # 精确调度内核（子集枚举 + 记忆化 DFS + oracle 友好）
+│   ├── service.py     # 录入、试查装配、确认六步核对与原子落库、排程缓存装配
+│   ├── scheduler.py   # 精确调度内核（子集枚举+记忆化 DFS；/schedule 位掩码迭代
+│   │                  #   炉次 + 字典序分支限界 solve_optimal）
+│   └── preview_cache.py # /schedule 状态指纹缓存 + 同键单飞（四工位并发合并）
 ├── tests/
 │   ├── conftest.py    # 每用例临时 SQLite + TestClient
-│   ├── test_scheduler.py  # 场景测试 + 200 组暴力 oracle 对拍
-│   └── test_api.py        # API 全流程/失败原子性/校验
-├── scripts/smoke_test.py   # 对运行中服务的 19 项端到端冒烟（纯标准库）
+│   ├── test_scheduler.py  # 场景测试 + 200 组暴力 oracle 对拍 + 性能/tie-break
+│   ├── test_api.py        # API 全流程/失败原子性/校验
+│   └── test_schedule_perf.py # 四人并发首查、确认后缓存失效、单飞合并
+├── scripts/
+│   ├── smoke_test.py       # 对运行中服务的 19 项端到端冒烟（纯标准库）
+│   └── bench_schedule.py  # 交班性能场景复现 / 1.5 倍验收对比（纯标准库）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import time
 
 import pytest
 
@@ -230,3 +231,136 @@ def test_scheduler_matches_bruteforce_oracle(seed):
         f"seed={seed} earliest mismatch engine={eng_t} oracle={ora_t} "
         f"trays={[(t.earliest,t.latest,t.duration) for t in trays]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 交班性能场景：5 炉位 / 10 盘 / 每盘 5 分钟 / earliest=0..9 / latest=60
+# 四个工位同时首查同一份排炉表；旧无界 DP 单次要约 6 秒，新内核须毫秒级
+# 且答案仍满足“炉次最少 + 逐炉进炉分钟字典序最早”。
+# ---------------------------------------------------------------------------
+SHIFT_HANDOVER_TRAYS = [
+    # (tray_no, earliest, latest, duration)：最早进炉分钟依次 0..9
+    (i + 1, i, 60, 5)
+    for i in range(10)
+]
+
+
+def test_shift_handover_benchmark_optimal_schedule_and_speed():
+    sched = Scheduler(make_trays(SHIFT_HANDOVER_TRAYS), capacity=5)
+    all_ids = ids(sched)
+
+    started = time.perf_counter()
+    plan = sched.solve(all_ids, 0)
+    elapsed = time.perf_counter() - started
+
+    assert plan is not None
+    # 最少炉次 = ceil(10/5) = 2；首炉必须收纳最早的 5 盘（earliest 0..4），
+    # 其规范开炉时刻 = max(0, 4) = 4；烤箱占用至 9，次炉 earliest 最大为 9，
+    # 故次炉第 9 分钟进炉、占用至 14。
+    assert [(d.tray_ids, d.start_minute, d.occupied_until) for d in plan] == [
+        ((0, 1, 2, 3, 4), 4, 9),
+        ((5, 6, 7, 8, 9), 9, 14),
+    ]
+    # 宽松的回归上界：防止退回到枚举全部状态的旧 DP（该实例约 6s）。
+    assert elapsed < 1.0, f"solve 耗时 {elapsed:.3f}s，性能回退"
+
+
+def test_shift_handover_schedule_is_repeatable():
+    """同一内核重复求解结果一致（每次请求新建 Scheduler，结果也必须稳定）。"""
+    expected = [
+        ((0, 1, 2, 3, 4), 4, 9),
+        ((5, 6, 7, 8, 9), 9, 14),
+    ]
+    for _ in range(5):
+        sched = Scheduler(make_trays(SHIFT_HANDOVER_TRAYS), capacity=5)
+        plan = sched.solve(ids(sched), 0)
+        assert [(d.tray_ids, d.start_minute, d.occupied_until) for d in plan] == expected
+
+
+def test_lexicographic_tiebreak_picks_earlier_first_batch():
+    """炉次相同时，首炉进炉分钟更小的方案胜出（capacity=2，4 盘等时长）。"""
+    trays = make_trays([
+        (1, 0, 60, 5),   # 内部 id 0：早窗
+        (2, 0, 60, 5),   # 内部 id 1：早窗
+        (3, 10, 60, 5),  # 内部 id 2：晚窗
+        (4, 10, 60, 5),  # 内部 id 3：晚窗
+    ])
+    sched = Scheduler(trays, capacity=2)
+    plan = sched.solve(ids(sched), 0)
+    assert plan is not None
+    # 2 炉为最少；先烤两个早窗盘 @0（占用至 5），再烤两个晚窗盘：
+    # 规范时刻 max(5, 10)=10。交叉分组会把首炉推到第 10 分钟，更差。
+    assert [(d.tray_ids, d.start_minute, d.occupied_until) for d in plan] == [
+        ((0, 1), 0, 5),
+        ((2, 3), 10, 15),
+    ]
+
+
+def test_fast_solver_matches_bruteforce_optimal_score():
+    """对新内核追加一轮 n<=8 的独立暴力最优分数对拍（字典序目标）。"""
+    rng = random.Random(99173)
+    for seed in range(120):
+        n = rng.randint(1, 8)
+        capacity = rng.randint(1, 3)
+        trays = []
+        for no in range(1, n + 1):
+            earliest = rng.randint(0, 5)
+            latest = earliest + rng.randint(0, 8)
+            duration = rng.randint(1, 5)
+            trays.append(TraySpec(id=no - 1, tray_no=no, earliest=earliest,
+                                 latest=latest, duration=duration))
+        sched = Scheduler(trays, capacity)
+        all_ids = frozenset(t.id for t in trays)
+        free_at = rng.randint(0, 3)
+        plan = sched.solve(all_ids, free_at)
+
+        best_score = _bruteforce_optimal_score(trays, capacity, free_at)
+        if best_score is None:
+            assert plan is None, f"seed={seed} 应有无解"
+        else:
+            assert plan is not None
+            got = (len(plan), tuple(d.start_minute for d in plan))
+            assert got == best_score, (
+                f"seed={seed} got={got} oracle={best_score} "
+                f"trays={[(t.earliest, t.latest, t.duration) for t in trays]}"
+            )
+
+
+def _bruteforce_optimal_score(trays, capacity, free_at):
+    """独立穷举所有有序分组序列，返回最优 (炉数, 进炉分钟元组) 或 None。"""
+    n = len(trays)
+    groups = []
+    by_dur: dict[int, list[int]] = {}
+    for i, t in enumerate(trays):
+        by_dur.setdefault(t.duration, []).append(i)
+    for duration, members in by_dur.items():
+        m = len(members)
+        for gm in range(1, 1 << m):
+            if gm.bit_count() > capacity:
+                continue
+            mask = 0
+            for k in range(m):
+                if gm & (1 << k):
+                    mask |= 1 << members[k]
+            groups.append((mask, duration))
+    full = (1 << n) - 1
+    best = None
+
+    def dfs(rem, now, starts):
+        nonlocal best
+        if rem == 0:
+            score = (len(starts), tuple(starts))
+            if best is None or score < best:
+                best = score
+            return
+        for mask, duration in groups:
+            if (mask & rem) != mask:
+                continue
+            members = [i for i in range(n) if mask & (1 << i)]
+            start = max(now, max(trays[i].earliest for i in members))
+            if start > min(trays[i].latest for i in members):
+                continue
+            dfs(rem ^ mask, start + duration, starts + [start])
+
+    dfs(full, free_at, [])
+    return best
